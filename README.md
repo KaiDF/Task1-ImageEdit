@@ -1,11 +1,10 @@
 # Task1-ImageEdit
 
-这个目录提供 4 个 image-edit baseline 的统一落地：
+这个目录提供 3 个 image-edit baseline 的统一落地：
 
 - `Qwen/Qwen-Image-Edit`
 - `meituan-longcat/LongCat-Image-Edit-Turbo`
 - `black-forest-labs/FLUX.1-Kontext-dev`
-- `timbrooks/instruct-pix2pix`
 
 目标任务是：输入一张模特穿搭图，输出模特身上所有单品的 `正面平铺视角 + 白色背景` 商品图。
 
@@ -27,9 +26,9 @@
 - `scripts/infer.py`: 统一 inference CLI
 - `scripts/train_longcat_edit.py`: 官方 `LongCat-Image` `edit_lora` / `edit_sft` launcher
 - `scripts/train_flux_kontext.py`: 官方 diffusers `Kontext` LoRA 训练 launcher
-- `scripts/train_instruct_pix2pix.py`: 官方 diffusers `InstructPix2Pix` 训练 launcher
 - `scripts/train_qwen_edit.py`: `Qwen-Edit` 的 `DiffSynth-Studio` 原生训练 launcher
-- `scripts/enrich_manifest.py`: 给 manifest 自动补齐 4 个模型对应 prompt
+- `scripts/enrich_manifest.py`: 给已有 manifest 自动补齐 3 个模型对应 prompt
+- `scripts/prepare_dataset.py`: 从 `data/` 原始目录生成 `train/val/test` manifest
 
 ## 2. 环境配置
 
@@ -59,11 +58,49 @@ hf auth login
 5. clone `LongCat-Image` 到 `external/LongCat-Image`
 6. clone `DiffSynth-Studio` 到 `external/DiffSynth-Studio`
 7. 以 editable 方式安装 `diffusers`、`LongCat-Image`、`DiffSynth-Studio` 和本项目
-8. 安装 `dreambooth` 与 `instruct_pix2pix` 官方 examples 依赖
+8. 安装 `dreambooth` 官方 example 依赖
 
 ## 3. 数据格式
 
-统一使用一个 `manifest.jsonl`。每一行一个样本，最少包含：
+本仓库现在支持两种数据入口：
+
+1. 原始目录 `data/`
+2. 统一的 `manifest.jsonl`
+
+### 3.1 原始目录 `data/`
+
+如果你的数据已经按题目要求放在 `data/` 下，推荐直接使用原始目录入口：
+
+```text
+data/
+├── Male_1-300/
+│   ├── bid_pid_dict.npy
+│   ├── label.csv
+│   ├── look.csv
+│   └── photos/
+├── Female_1-500/
+└── Child_1-200/
+```
+
+说明：
+
+- `bid_pid_dict.npy`: outfit `bid` 到单品 `pid` 的映射
+- `photos/`: 同时包含 outfit 图和单品图
+- `label.csv`: 单品属性表，其中 `category` 会直接作为 prompt 输入
+- `look.csv`: 仅用于读取 outfit 下单品顺序，不再使用其中的 summary 文案构造 prompt
+- 数据会按每个大类目录分别做 outfit-level `7:1:2` 切分，生成 `train/val/test`
+
+你可以先手动生成 manifest：
+
+```bash
+python scripts/prepare_dataset.py \
+  --data-root data \
+  --output-dir output/manifests
+```
+
+### 3.2 统一 `manifest.jsonl`
+
+如果你已经有整理好的 manifest，也可以继续直接使用。每一行一个样本，最少包含：
 
 ```json
 {
@@ -79,13 +116,14 @@ hf auth login
 
 - `source_image`: 模特穿搭图
 - `target_image`: 你用于 SFT 的目标平铺图
-- `items`: 单品列表。四条模型都会用到
-- `outfit_summary`: 可选，补充材质、层次、版型等信息
+- `items`: 当前实现里通常就是单个单品类别，例如 `["outerwear"]`
+- `outfit_summary`: 可选，但当前从 `data/` 原始目录自动生成时不会使用
 - `width` / `height`: 可选。`LongCat` 导出训练数据时会优先复用；如果不提供，就读取 `target_image` 的真实尺寸
+- `output_subpath`: 可选。批量推理时如果提供，会按这个相对路径保存结果
 
 示例见 [examples/train_manifest.example.jsonl](/Users/fengkaidong/Desktop/FashionData/Baselines/Task1-ImageEdit/examples/train_manifest.example.jsonl)。
 
-如果你想自动补齐四套 prompt：
+如果你已经有自己的 manifest，想自动补齐三套 prompt：
 
 ```bash
 python scripts/enrich_manifest.py \
@@ -97,40 +135,32 @@ python scripts/enrich_manifest.py \
 
 ### 4.1 Qwen-Edit prompt
 
-强调图像理解和商品图重构：
+当前默认按单个单品生成：
 
 ```text
-From the provided outfit photo, extract the worn garments and convert the scene into a product-only image. Show all clothing items worn by the model as separate front-view flat-lay product shots on a pure white studio background. Remove the person completely. Keep the exact garment count, colors, prints, fabric texture, logos, trims, buttons, zippers, hems, sleeve lengths, silhouettes, and layering relationships. Make every garment fully visible, centered, neatly spaced, and retail-catalog clean. No body parts, no mannequin, no hanger, no shoes, no jewelry, no props, no text, no watermark.
+A professional e-commerce product flat-lay photography of the isolated outerwear worn by the model in the source image. Top-down view, completely cut out and perfectly positioned on a pure solid white (#FFFFFF) background. Reconstruct the full shape of this outerwear, including the collar and sleeves. Strictly present exactly ONE single un-duplicated item. Maintain the exact original fabric, texture, color, and structural details from the source. High-end clean studio lighting, pristine and highly detailed, sharp edges without any bleeding.
 ```
 
 默认 negative prompt：
 
 ```text
-person, model, body, face, hands, mannequin, hanger, folded clothes, back view, side view, cluttered background, colored background, accessories, shoes, bags, jewelry, watermark, text, collage border
+(human feature, skin, face, hand, arm, leg, model body:1.5), original background, environmental shadows, other garments, overlapping clothes, noise, artifacts, duplicate items, multiple instances, hallucinated patterns, missing parts.
 ```
 
 ### 4.2 LongCat-Image-Edit prompt
 
-适合 instruction-based editing，默认也会带 negative prompt：
+和 `Qwen-Edit` 共用同一套单品提取 prompt 与 negative prompt：
 
 ```text
-Edit this outfit photo into a clean retail product flat-lay image. Show all clothing items worn by the model as separate front-view flat-lay product shots on a pure white studio background. Remove the person completely. Keep the exact garment count, colors, prints, fabric texture, logos, trims, buttons, zippers, hems, sleeve lengths, silhouettes, and layering relationships. Make every garment fully visible, centered, neatly spaced, and retail-catalog clean. No body parts, no mannequin, no hanger, no shoes, no jewelry, no props, no text, no watermark.
+A professional e-commerce product flat-lay photography of the isolated outerwear worn by the model in the source image. Top-down view, completely cut out and perfectly positioned on a pure solid white (#FFFFFF) background. Reconstruct the full shape of this outerwear, including the collar and sleeves. Strictly present exactly ONE single un-duplicated item. Maintain the exact original fabric, texture, color, and structural details from the source. High-end clean studio lighting, pristine and highly detailed, sharp edges without any bleeding.
 ```
 
 ### 4.3 FLUX Kontext prompt
 
-偏短句式编辑指令：
+偏短句式编辑指令，默认按单个单品生成，并把 prompt 压到很短：
 
 ```text
-Remove the model and output only the garments being worn. Show all clothing items worn by the model as separate front-view flat-lay product shots on a pure white studio background. Keep the exact garment count, colors, prints, fabric texture, logos, trims, buttons, zippers, hems, sleeve lengths, silhouettes, and layering relationships. Make every garment fully visible, centered, neatly spaced, and retail-catalog clean. No person, no mannequin, no accessories, no props, no watermark.
-```
-
-### 4.4 InstructPix2Pix prompt
-
-更直接的 imperative instruction：
-
-```text
-Turn this fashion photo into a clean product flat-lay image. Show all clothing items worn by the model as separate front-view flat-lay product shots on a pure white studio background. Remove the person and the original background. Keep the exact garment count, colors, prints, fabric texture, logos, trims, buttons, zippers, hems, sleeve lengths, silhouettes, and layering relationships.
+Extract only the outerwear as a flat lay on pure white. Show full collar and sleeves. Keep exact color, fabric, shape, and details. One item only.
 ```
 
 ## 5. Inference
@@ -219,21 +249,31 @@ python scripts/infer.py \
   --guidance-scale 3.5
 ```
 
-### 5.4 InstructPix2Pix
+### 5.4 批量推理
+
+直接使用原始 `data/` 目录做测试集推理：
 
 ```bash
 python scripts/infer.py \
-  --model instruct_pix2pix \
-  --input-image path/to/look.jpg \
-  --output outputs/pix2pix/look_0001.png \
-  --device cuda \
-  --dtype fp16 \
-  --steps 30 \
-  --guidance-scale 7.5 \
-  --image-guidance-scale 1.5
+  --model flux_kontext \
+  --data-root data \
+  --split test \
+  --output-dir output/flux_test
 ```
 
-### 5.5 批量推理
+此时输出会按 outfit 分目录保存，例如：
+
+```text
+output/flux_test/
+└── Male_1-300_b1/
+    ├── 01_mid_layer_top_p1.png
+    ├── 01_inner_top_p2.png
+    ├── 02_inner_top_p3.png
+    ├── 01_bottom_p4.png
+    └── 01_shoes_p5.png
+```
+
+如果你已经准备好了 manifest，也可以继续直接传 `--manifest`：
 
 ```bash
 python scripts/infer.py \
@@ -250,7 +290,8 @@ python scripts/infer.py \
 
 ```bash
 python scripts/train_flux_kontext.py \
-  --manifest data/manifest/train_enriched.jsonl \
+  --data-root data \
+  --split train \
   --output-dir checkpoints/flux_kontext_flatlay \
   --accelerate-config configs/accelerate_single_gpu.yaml \
   --gradient-checkpointing \
@@ -258,18 +299,7 @@ python scripts/train_flux_kontext.py \
   --use-8bit-adam
 ```
 
-### 6.2 InstructPix2Pix
-
-```bash
-python scripts/train_instruct_pix2pix.py \
-  --manifest data/manifest/train_enriched.jsonl \
-  --output-dir checkpoints/instruct_pix2pix_flatlay \
-  --accelerate-config configs/accelerate_single_gpu.yaml \
-  --gradient-checkpointing \
-  --enable-xformers-memory-efficient-attention
-```
-
-### 6.3 LongCat-Image edit LoRA / SFT
+### 6.2 LongCat-Image edit LoRA / SFT
 
 `LongCat-Image` 官方仓库在 `train_examples/edit_lora` 和 `train_examples/edit_sft` 里已经给了参考。本仓库做了两件事：
 
@@ -280,7 +310,8 @@ LoRA 示例：
 
 ```bash
 python scripts/train_longcat_edit.py \
-  --manifest data/manifest/train_enriched.jsonl \
+  --data-root data \
+  --split train \
   --output-dir checkpoints/longcat_edit_lora_flatlay \
   --longcat-root external/LongCat-Image \
   --training-mode lora \
@@ -291,7 +322,8 @@ python scripts/train_longcat_edit.py \
 
 ```bash
 python scripts/train_longcat_edit.py \
-  --manifest data/manifest/train_enriched.jsonl \
+  --data-root data \
+  --split train \
   --output-dir checkpoints/longcat_edit_sft_flatlay \
   --longcat-root external/LongCat-Image \
   --training-mode sft \
@@ -304,7 +336,7 @@ python scripts/train_longcat_edit.py \
 - 你也可以手动覆盖 `--pretrained-model-name-or-path` 指向本地权重目录或其他 LongCat edit checkpoint。
 - 如果你修改了 `--gradient-accumulation-steps`，同时也要检查 [configs/accelerate_zero2_longcat.yaml](/Users/fengkaidong/Desktop/FashionData/Baselines/Task1-ImageEdit/configs/accelerate_zero2_longcat.yaml) 里的 `gradient_accumulation_steps` 是否一致。
 
-### 6.4 Qwen-Edit
+### 6.3 Qwen-Edit
 
 `Qwen-Edit` 已经切到 `DiffSynth-Studio` 原生训练路径。这里不再走 `diffusers` 兼容 LoRA，而是：
 
@@ -314,7 +346,8 @@ python scripts/train_longcat_edit.py \
 
 ```bash
 python scripts/train_qwen_edit.py \
-  --manifest data/manifest/train_enriched.jsonl \
+  --data-root data \
+  --split train \
   --output-dir checkpoints/qwen_edit_lora_flatlay \
   --diffsynth-root external/DiffSynth-Studio \
   --accelerate-config configs/accelerate_zero2offload_qwen_diffsynth.yaml \
@@ -341,7 +374,8 @@ python scripts/infer.py \
 
 ```bash
 python scripts/train_qwen_edit.py \
-  --manifest data/manifest/train_enriched.jsonl \
+  --data-root data \
+  --split train \
   --output-dir checkpoints/qwen_edit_2511_lora_flatlay \
   --pretrained-model-name-or-path Qwen/Qwen-Image-Edit-2511 \
   --zero-cond-t
@@ -355,7 +389,6 @@ python scripts/train_qwen_edit.py \
 - LongCat train examples README: <https://github.com/meituan-longcat/LongCat-Image/blob/main/train_examples/README.md>
 - DiffSynth-Studio: <https://github.com/modelscope/DiffSynth-Studio>
 - FLUX Kontext model card: <https://huggingface.co/black-forest-labs/FLUX.1-Kontext-dev>
-- InstructPix2Pix diffusers docs: <https://huggingface.co/docs/diffusers/main/en/training/instructpix2pix>
 - diffusers `Kontext` trainer: <https://github.com/huggingface/diffusers/blob/main/examples/dreambooth/train_dreambooth_lora_flux_kontext.py>
 - DiffSynth `Qwen-Image-Edit` LoRA example: <https://github.com/modelscope/DiffSynth-Studio/blob/main/examples/qwen_image/model_training/lora/Qwen-Image-Edit.sh>
 
@@ -365,4 +398,3 @@ python scripts/train_qwen_edit.py \
 - `DiffSynth` 产出的 Qwen LoRA 不应默认当成 `diffusers` LoRA 直接加载，推理也应继续走 `DiffSynth`。
 - `LongCat-Image` 官方公开训练样例默认针对 `LongCat-Image-Edit`，不是 `LongCat-Image-Edit-Turbo`；如果你要把 LoRA 套到 Turbo 上，需要自行验证兼容性。
 - `FLUX.1-Kontext-dev` 和 `Qwen-Image-Edit` 都很吃显存，建议至少 48GB 级别显卡做高分辨率训练。
-- `InstructPix2Pix` 对“多单品平铺拆解”这种结构性重排任务通常弱于 `Qwen-Edit` 和 `FLUX Kontext`，更适合作为轻量 baseline。

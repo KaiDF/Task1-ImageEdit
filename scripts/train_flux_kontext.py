@@ -11,6 +11,7 @@ if str(PROJECT_SRC) not in sys.path:
     sys.path.insert(0, str(PROJECT_SRC))
 
 from task1_image_edit.io import project_root
+from task1_image_edit.raw_dataset import prepare_split_manifest
 from task1_image_edit.trainers.common import build_training_env, ensure_diffusers_script, run_command
 
 
@@ -18,9 +19,13 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Launch official diffusers FLUX Kontext LoRA training.")
     parser.add_argument(
         "--manifest",
-        required=True,
+        default=None,
         help="Training manifest path (.jsonl or bid->pid .npy index resolved by task1_image_edit.io.load_manifest).",
     )
+    parser.add_argument("--data-root", default=None, help="Raw dataset root containing the 3 category folders under data/.")
+    parser.add_argument("--split", choices=["train", "val", "test"], default="train")
+    parser.add_argument("--split-seed", type=int, default=42)
+    parser.add_argument("--split-ratio", default="7:1:2")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument(
         "--diffusers-root",
@@ -45,11 +50,23 @@ def parse_args():
     parser.add_argument("--cache-latents", action="store_true")
     parser.add_argument("--use-8bit-adam", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if bool(args.manifest) == bool(args.data_root):
+        raise ValueError("Specify exactly one of --manifest or --data-root")
+    return args
 
 
 def main():
     args = parse_args()
+    manifest_path = args.manifest
+    if args.data_root:
+        manifest_path = prepare_split_manifest(
+            data_root=args.data_root,
+            output_dir=Path(args.output_dir).resolve() / "_prepared_manifests",
+            split=args.split,
+            split_ratio=args.split_ratio,
+            seed=args.split_seed,
+        )
     script_path = ensure_diffusers_script(
         args.diffusers_root,
         "examples/dreambooth/train_dreambooth_lora_flux_kontext.py",
@@ -113,7 +130,7 @@ def main():
     if args.aspect_ratio_buckets:
         command.extend(["--aspect_ratio_buckets", args.aspect_ratio_buckets])
 
-    env = build_training_env(args.manifest)
+    env = build_training_env(manifest_path)
     run_command(command, env=env, dry_run=args.dry_run)
 
 

@@ -36,7 +36,6 @@ python -m pip install -e "$DIFFUSERS_DIR"
 python -m pip install -e "$DIFFSYNTH_DIR"
 python -m pip install -e "$LONGCAT_DIR"
 python -m pip install -r "$DIFFUSERS_DIR/examples/dreambooth/requirements_flux.txt"
-python -m pip install -r "$DIFFUSERS_DIR/examples/instruct_pix2pix/requirements.txt"
 
 cat <<EOF
 Environment ready.

@@ -47,7 +47,6 @@ def main():
             "longcat_sft_prompt": bundle.longcat_sft,
             "longcat_negative_prompt": bundle.longcat_edit_negative,
             "flux_prompt": bundle.flux_kontext_infer,
-            "pix2pix_prompt": bundle.instruct_pix2pix_infer,
             "qwen_sft_prompt": bundle.qwen_sft,
         }
         for key, value in defaults.items():

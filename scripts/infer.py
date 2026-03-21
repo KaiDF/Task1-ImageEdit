@@ -2,17 +2,31 @@
 from __future__ import annotations
 
 import argparse
+import site
 import sys
 from pathlib import Path
+
+
+def _remove_user_site_packages() -> None:
+    try:
+        user_site = site.getusersitepackages()
+    except Exception:
+        return
+    user_sites = {user_site} if isinstance(user_site, str) else set(user_site)
+    sys.path[:] = [path for path in sys.path if path not in user_sites]
+
+
+_remove_user_site_packages()
 
 PROJECT_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(PROJECT_SRC) not in sys.path:
     sys.path.insert(0, str(PROJECT_SRC))
 
-from task1_image_edit.io import load_manifest, prompt_context_from_manifest_row
+from task1_image_edit.io import load_manifest, prompt_context_from_manifest_row, project_root
 from task1_image_edit.models.base import InferenceRequest
 from task1_image_edit.prompts import canonical_model_name, select_inference_prompt
-from task1_image_edit.runtime import ensure_diffsynth_available
+from task1_image_edit.raw_dataset import prepare_split_manifest
+from task1_image_edit.runtime import ensure_diffsynth_available, raise_if_diffusers_dependency_error
 
 
 def _pick_prompt_context(cli_value, row_context, key):
@@ -23,6 +37,40 @@ def _pick_prompt_context(cli_value, row_context, key):
         if value not in (None, ""):
             return value
     return None
+
+
+def _provided_option_names(argv: list[str]) -> set[str]:
+    provided: set[str] = set()
+    for token in argv:
+        if not token.startswith("--"):
+            continue
+        if "=" in token:
+            provided.add(token.split("=", 1)[0])
+        else:
+            provided.add(token)
+    return provided
+
+
+def _validate_qwen_inputs(args, provided_options: set[str]) -> None:
+    unsupported = []
+    if "--guidance-scale" in provided_options:
+        unsupported.append("--guidance-scale")
+    if "--image-guidance-scale" in provided_options:
+        unsupported.append("--image-guidance-scale")
+    if "--max-sequence-length" in provided_options:
+        unsupported.append("--max-sequence-length")
+    if unsupported:
+        raise ValueError(
+            "qwen_edit does not use "
+            + ", ".join(unsupported)
+            + ". Use --true-cfg-scale to control Qwen guidance."
+        )
+    if args.manifest and Path(args.manifest).suffix.lower() == ".npy":
+        raise ValueError(
+            "qwen_edit does not support --manifest with a bid->pid .npy index because that path lacks "
+            "the category prompt context Qwen inference expects. Use --data-root to auto-build a JSONL "
+            "manifest or pass an enriched .jsonl manifest instead."
+        )
 
 
 def build_runner(args):
@@ -53,13 +101,17 @@ def build_runner(args):
                     "longcat_edit_turbo requires the 'diffusers' and 'peft' packages in the same Python environment that runs scripts/infer.py"
                 ) from exc
             raise
-        return LongCatEditRunner(
-            model_name_or_path=args.model_name_or_path,
-            device=args.device,
-            dtype=args.dtype,
-            lora_path=args.lora_path,
-            offload=args.offload,
-        )
+        try:
+            return LongCatEditRunner(
+                model_name_or_path=args.model_name_or_path,
+                device=args.device,
+                dtype=args.dtype,
+                lora_path=args.lora_path,
+                offload=args.offload,
+            )
+        except RuntimeError as exc:
+            raise_if_diffusers_dependency_error(exc, "longcat_edit_turbo")
+            raise
     common = {
         "model_name_or_path": args.model_name_or_path,
         "device": args.device,
@@ -76,16 +128,12 @@ def build_runner(args):
                     "flux_kontext requires the 'diffusers' package in the same Python environment that runs scripts/infer.py"
                 ) from exc
             raise
-        return FluxKontextRunner(**common)
-    try:
-        from task1_image_edit.models.instruct_pix2pix import InstructPix2PixRunner
-    except ModuleNotFoundError as exc:
-        if exc.name == "diffusers":
-            raise ModuleNotFoundError(
-                "instruct_pix2pix requires the 'diffusers' package in the same Python environment that runs scripts/infer.py"
-            ) from exc
-        raise
-    return InstructPix2PixRunner(**common)
+        try:
+            return FluxKontextRunner(**common)
+        except RuntimeError as exc:
+            raise_if_diffusers_dependency_error(exc, "flux_kontext")
+            raise
+    raise ValueError(f"Unsupported model: {args.model}")
 
 
 def build_prompt(args, row):
@@ -93,7 +141,6 @@ def build_prompt(args, row):
         "qwen_edit": "qwen_prompt",
         "longcat_edit_turbo": "longcat_prompt",
         "flux_kontext": "flux_prompt",
-        "instruct_pix2pix": "pix2pix_prompt",
     }
     negative_field_map = {
         "qwen_edit": ("qwen_negative_prompt", "negative_prompt"),
@@ -155,9 +202,12 @@ def run_batch(runner, args):
     output_dir.mkdir(parents=True, exist_ok=True)
     for row in rows:
         prompt, negative_prompt = build_prompt(args, row)
+        output_subpath = row.get("output_subpath") or f"{row['sample_id']}.png"
+        output_path = output_dir / output_subpath
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         request = InferenceRequest(
             input_image=row["source_image"],
-            output_path=str(output_dir / f"{row['sample_id']}.png"),
+            output_path=str(output_path),
             prompt=prompt,
             negative_prompt=negative_prompt,
             seed=args.seed,
@@ -173,7 +223,7 @@ def run_batch(runner, args):
         print(f"{row['sample_id']}\t{saved_path}")
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Unified inference entry for Task1 image-edit baselines.")
     parser.add_argument("--model", required=True)
     parser.add_argument("--model-name-or-path", default=None)
@@ -203,10 +253,18 @@ def parse_args():
     parser.add_argument("--input-image", default=None)
     parser.add_argument("--output", default=None)
     parser.add_argument("--manifest", default=None, help="Batch manifest path (.jsonl or bid->pid .npy index).")
+    parser.add_argument("--data-root", default=None, help="Raw dataset root containing the 3 category folders under data/.")
+    parser.add_argument("--split", choices=["train", "val", "test"], default="test")
+    parser.add_argument("--split-seed", type=int, default=42)
+    parser.add_argument("--split-ratio", default="7:1:2")
     parser.add_argument("--output-dir", default=None)
-    args = parser.parse_args()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    provided_options = _provided_option_names(argv)
+    args = parser.parse_args(argv)
 
     canonical = canonical_model_name(args.model)
+    if canonical == "qwen_edit":
+        _validate_qwen_inputs(args, provided_options)
     defaults = {
         "qwen_edit": {
             "model_name_or_path": "Qwen/Qwen-Image-Edit",
@@ -217,6 +275,7 @@ def parse_args():
             "true_cfg_scale": 4.0,
         },
         "longcat_edit_turbo": {
+            "model_name_or_path": "/anvil/scratch/x-zsun6/LongCat-Image-Edit-Turbo",
             "dtype": "bf16",
             "steps": None,
             "guidance_scale": None,
@@ -224,18 +283,10 @@ def parse_args():
             "true_cfg_scale": 4.0,
         },
         "flux_kontext": {
-            "model_name_or_path": "black-forest-labs/FLUX.1-Kontext-dev",
+            "model_name_or_path": "/anvil/scratch/x-zsun6/FLUX.1-Kontext-dev",
             "dtype": "bf16",
             "steps": 28,
             "guidance_scale": 3.5,
-            "image_guidance_scale": 1.5,
-            "true_cfg_scale": 4.0,
-        },
-        "instruct_pix2pix": {
-            "model_name_or_path": "timbrooks/instruct-pix2pix",
-            "dtype": "fp16",
-            "steps": 30,
-            "guidance_scale": 7.5,
             "image_guidance_scale": 1.5,
             "true_cfg_scale": 4.0,
         },
@@ -263,12 +314,24 @@ def parse_args():
         args.image_guidance_scale = model_defaults["image_guidance_scale"]
     if args.true_cfg_scale is None:
         args.true_cfg_scale = model_defaults["true_cfg_scale"]
-    if bool(args.manifest) == bool(args.input_image):
-        raise ValueError("Specify exactly one of --input-image or --manifest")
+    batch_inputs = [value for value in (args.manifest, args.data_root) if value]
+    if len(batch_inputs) > 1:
+        raise ValueError("Specify at most one of --manifest or --data-root")
+    if bool(batch_inputs) == bool(args.input_image):
+        raise ValueError("Specify exactly one of --input-image or a batch source (--manifest / --data-root)")
     if args.input_image and not args.output:
         raise ValueError("--output is required with --input-image")
-    if args.manifest and not args.output_dir:
-        raise ValueError("--output-dir is required with --manifest")
+    if batch_inputs and not args.output_dir:
+        raise ValueError("--output-dir is required with batch inference")
+    if args.data_root:
+        manifest_dir = project_root() / "output" / "manifests"
+        args.manifest = prepare_split_manifest(
+            data_root=args.data_root,
+            output_dir=manifest_dir,
+            split=args.split,
+            split_ratio=args.split_ratio,
+            seed=args.split_seed,
+        )
     args.model = canonical
     return args
 

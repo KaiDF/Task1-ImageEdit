@@ -19,6 +19,13 @@ def _calculate_dimensions(target_area: int, ratio: float) -> tuple[int, int]:
     return int(width), int(height)
 
 
+def _resolve_inference_size(image_size: tuple[int, int], edit_image_auto_resize: bool) -> tuple[int, int]:
+    if not edit_image_auto_resize:
+        return image_size
+    width, height = image_size
+    return _calculate_dimensions(1024 * 1024, width / height)
+
+
 def _resolve_lora_checkpoint(path: str | None) -> str | None:
     if path is None:
         return None
@@ -132,8 +139,9 @@ class QwenEditRunner:
 
     def run(self, request: InferenceRequest) -> str:
         image = load_rgb_image(request.input_image)
-        width, height = _calculate_dimensions(1024 * 1024, image.size[0] / image.size[1])
-        edit_image = [image] if self.zero_cond_t else image
+        width, height = _resolve_inference_size(image.size, request.edit_image_auto_resize)
+        effective_zero_cond_t = self.zero_cond_t or request.zero_cond_t
+        edit_image = [image] if effective_zero_cond_t else image
         result = self.pipeline(
             prompt=request.prompt,
             negative_prompt=request.negative_prompt or "",
@@ -144,7 +152,7 @@ class QwenEditRunner:
             num_inference_steps=request.num_inference_steps,
             height=height,
             width=width,
-            zero_cond_t=self.zero_cond_t or request.zero_cond_t,
+            zero_cond_t=effective_zero_cond_t,
         )
         output_path = prepare_output_path(request.output_path)
         result.save(output_path)

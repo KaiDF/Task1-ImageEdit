@@ -14,6 +14,7 @@ if str(PROJECT_SRC) not in sys.path:
 
 from task1_image_edit.datasets.longcat_edit import export_manifest_to_longcat_edit
 from task1_image_edit.io import project_root
+from task1_image_edit.raw_dataset import prepare_split_manifest
 from task1_image_edit.trainers.common import build_training_env, run_command
 
 
@@ -38,9 +39,13 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Launch official LongCat image-edit LoRA/SFT training.")
     parser.add_argument(
         "--manifest",
-        required=True,
+        default=None,
         help="Training manifest path (.jsonl or bid->pid .npy index resolved by task1_image_edit.io.load_manifest).",
     )
+    parser.add_argument("--data-root", default=None, help="Raw dataset root containing the 3 category folders under data/.")
+    parser.add_argument("--split", choices=["train", "val", "test"], default="train")
+    parser.add_argument("--split-seed", type=int, default=42)
+    parser.add_argument("--split-ratio", default="7:1:2")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument(
         "--longcat-root",
@@ -81,7 +86,10 @@ def parse_args():
     parser.add_argument("--allow-tf32", action="store_true")
     parser.add_argument("--use-8bit-adam", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if bool(args.manifest) == bool(args.data_root):
+        raise ValueError("Specify exactly one of --manifest or --data-root")
+    return args
 
 
 def load_base_config(longcat_root: str | Path, training_mode: str) -> tuple[Path, dict]:
@@ -96,11 +104,20 @@ def load_base_config(longcat_root: str | Path, training_mode: str) -> tuple[Path
 
 def main():
     args = parse_args()
+    manifest_path = args.manifest
+    if args.data_root:
+        manifest_path = prepare_split_manifest(
+            data_root=args.data_root,
+            output_dir=Path(args.output_dir).resolve() / "_prepared_manifests",
+            split=args.split,
+            split_ratio=args.split_ratio,
+            seed=args.split_seed,
+        )
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     metadata_path = output_dir / "longcat_edit_train_data.txt"
-    export_manifest_to_longcat_edit(args.manifest, metadata_path)
+    export_manifest_to_longcat_edit(manifest_path, metadata_path)
 
     _, config = load_base_config(args.longcat_root, args.training_mode)
     config_updates = {
@@ -165,7 +182,7 @@ def main():
     if args.use_8bit_adam:
         command.append("--use_8bit_adam")
 
-    env = build_training_env(args.manifest)
+    env = build_training_env(manifest_path)
     longcat_root = str(Path(args.longcat_root).resolve())
     current_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = longcat_root if not current_pythonpath else f"{longcat_root}:{current_pythonpath}"
